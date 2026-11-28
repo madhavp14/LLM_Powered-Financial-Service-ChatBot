@@ -62,6 +62,7 @@ if _groq_api_key:
         groq_client = OpenAI(
             api_key=_groq_api_key,
             base_url="https://api.groq.com/openai/v1",
+            timeout=15.0,
         )
         logger.info("✅ Groq client initialized successfully (primary)")
     except ImportError:
@@ -86,6 +87,7 @@ if _gemini_api_key:
         gemini_client = OpenAI(
             api_key=_gemini_api_key,
             base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            timeout=15.0,
         )
         logger.info("✅ Gemini client initialized successfully (fallback ready)")
     except ImportError:
