@@ -49,7 +49,55 @@ SYSTEM_PROMPT = (
 
 
 # ──────────────────────────────────────────────────────────────────────
-# HuggingFace Client Setup (PRIMARY — Free)
+# Groq Client Setup (PRIMARY — Free, OpenAI-compatible)
+# ──────────────────────────────────────────────────────────────────────
+
+groq_client = None
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
+_groq_api_key = os.getenv("GROQ_API_KEY") or os.getenv("Groq")
+
+if _groq_api_key:
+    try:
+        from openai import OpenAI
+        groq_client = OpenAI(
+            api_key=_groq_api_key,
+            base_url="https://api.groq.com/openai/v1",
+        )
+        logger.info("✅ Groq client initialized successfully (primary)")
+    except ImportError:
+        logger.warning("⚠️ openai not installed. Run: pip install openai")
+    except Exception as e:
+        logger.warning(f"⚠️ Groq client init failed: {e}")
+else:
+    logger.info("ℹ️ GROQ_API_KEY / Groq not found in environment. Groq provider disabled.")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Google Gemini Client Setup (FALLBACK 1 — Free, OpenAI-compatible)
+# ──────────────────────────────────────────────────────────────────────
+
+gemini_client = None
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+_gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("Gemini")
+
+if _gemini_api_key:
+    try:
+        from openai import OpenAI
+        gemini_client = OpenAI(
+            api_key=_gemini_api_key,
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        )
+        logger.info("✅ Gemini client initialized successfully (fallback ready)")
+    except ImportError:
+        logger.warning("⚠️ openai not installed. Run: pip install openai")
+    except Exception as e:
+        logger.warning(f"⚠️ Gemini client init failed: {e}")
+else:
+    logger.info("ℹ️ GEMINI_API_KEY / Gemini not found in environment. Gemini provider disabled.")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# HuggingFace Client Setup (FALLBACK 2 — Optional)
 # Uses the huggingface_hub library with OpenAI-compatible chat interface
 # ──────────────────────────────────────────────────────────────────────
 
@@ -109,9 +157,11 @@ def get_llm_response(user_message: str) -> str:
     Get an AI-generated response for a financial question.
 
     Strategy:
-        1. Try HuggingFace first (free)
-        2. If HF fails, try OpenAI (paid fallback)
-        3. If both fail, return a helpful error message
+        1. Try Groq first (free, fast)
+        2. If Groq fails, try Google Gemini (free)
+        3. If Gemini fails, try HuggingFace
+        4. If HuggingFace fails, try OpenAI (paid fallback)
+        5. If all fail, raise RuntimeError
 
     Args:
         user_message: The question the user asked.
@@ -120,31 +170,30 @@ def get_llm_response(user_message: str) -> str:
         The AI-generated response string.
 
     Raises:
-        RuntimeError: If both providers fail (caught by the route handler).
+        RuntimeError: If all configured providers fail (caught by the route handler).
     """
-
-    # ── Attempt 1: HuggingFace (Primary — Free) ──────────────────────
+    providers = []
+    if groq_client:
+        providers.append(("Groq", lambda: _call_openai_compatible(groq_client, GROQ_MODEL, user_message)))
+    if gemini_client:
+        providers.append(("Gemini", lambda: _call_openai_compatible(gemini_client, GEMINI_MODEL, user_message)))
     if hf_client:
-        try:
-            response = _call_huggingface(user_message)
-            logger.info("✅ Response generated via HuggingFace")
-            return response
-        except Exception as e:
-            logger.warning(f"⚠️ HuggingFace failed: {e}. Trying OpenAI fallback...")
-
-    # ── Attempt 2: OpenAI (Fallback — Paid) ───────────────────────────
+        providers.append(("HuggingFace", lambda: _call_huggingface(user_message)))
     if openai_client:
+        providers.append(("OpenAI", lambda: _call_openai_compatible(openai_client, OPENAI_MODEL, user_message)))
+
+    for name, call_fn in providers:
         try:
-            response = _call_openai(user_message)
-            logger.info("✅ Response generated via OpenAI (fallback)")
+            response = call_fn()
+            logger.info(f"✅ Response generated via {name}")
             return response
         except Exception as e:
-            logger.error(f"❌ OpenAI fallback also failed: {e}")
+            logger.warning(f"⚠️ {name} failed: {e}. Trying next provider...")
 
-    # ── Both providers failed ─────────────────────────────────────────
+    # ── All providers failed ──────────────────────────────────────────
     raise RuntimeError(
-        "Both HuggingFace and OpenAI providers are unavailable. "
-        "Please check your API tokens in config/.env"
+        "All configured LLM providers are unavailable. "
+        "Please check your API keys in config/.env or Render environment variables."
     )
 
 
@@ -190,7 +239,7 @@ def _call_huggingface(user_message: str, max_retries: int = 2) -> str:
                 error_str = str(e).lower()
 
                 # If rate-limited, wait and retry (exponential backoff)
-                if "429" in error_str or "rate" in error_str:
+                if "429" in error_str or "rate limit" in error_str or "rate_limit" in error_str:
                     wait_time = 2 ** attempt      # 1s, 2s, 4s
                     logger.warning(f"⏳ HF rate limited ({model_name}). Retrying in {wait_time}s (attempt {attempt + 1}/{max_retries + 1})")
                     time.sleep(wait_time)
@@ -205,20 +254,20 @@ def _call_huggingface(user_message: str, max_retries: int = 2) -> str:
     raise last_error
 
 
-def _call_openai(user_message: str) -> str:
+def _call_openai_compatible(client, model: str, user_message: str) -> str:
     """
-    Call the OpenAI Chat Completions API.
-
-    This is the fallback provider — only called if HuggingFace fails.
+    Call an OpenAI-compatible Chat Completions API (Groq, Gemini, OpenAI).
 
     Args:
+        client      : Initialized OpenAI client instance.
+        model       : Model identifier string.
         user_message: The user's question.
 
     Returns:
         The model's response text.
     """
-    completion = openai_client.chat.completions.create(
-        model=OPENAI_MODEL,
+    completion = client.chat.completions.create(
+        model=model,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_message},
@@ -241,14 +290,24 @@ def get_provider_status() -> dict:
         Useful for health checks and debugging.
     """
     return {
+        "groq": {
+            "configured": groq_client is not None,
+            "model": GROQ_MODEL,
+            "role": "primary (free)",
+        },
+        "gemini": {
+            "configured": gemini_client is not None,
+            "model": GEMINI_MODEL,
+            "role": "fallback 1 (free)",
+        },
         "huggingface": {
             "configured": hf_client is not None,
             "model": HF_MODEL,
-            "role": "primary (free)",
+            "role": "fallback 2 (optional)",
         },
         "openai": {
             "configured": openai_client is not None,
             "model": OPENAI_MODEL,
-            "role": "fallback (paid)",
+            "role": "fallback 3 (paid)",
         },
     }
