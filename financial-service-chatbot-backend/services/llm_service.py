@@ -53,7 +53,7 @@ SYSTEM_PROMPT = (
 # ──────────────────────────────────────────────────────────────────────
 
 groq_client = None
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 _groq_api_key = os.getenv("GROQ_API_KEY") or os.getenv("Groq")
 
 if _groq_api_key:
@@ -77,7 +77,7 @@ else:
 # ──────────────────────────────────────────────────────────────────────
 
 gemini_client = None
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 _gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("Gemini")
 
 if _gemini_api_key:
