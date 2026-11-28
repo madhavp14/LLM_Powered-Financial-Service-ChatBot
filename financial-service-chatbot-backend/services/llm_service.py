@@ -54,12 +54,22 @@ SYSTEM_PROMPT = (
 # ──────────────────────────────────────────────────────────────────────
 
 hf_client = None               # Will be initialized below if token exists
-HF_MODEL = "Qwen/Qwen2.5-7B-Instruct"   # Open-source model (confirmed on HF Inference Providers free tier)
+HF_MODEL = os.getenv("HF_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+HF_PROVIDER = os.getenv("HF_PROVIDER", "auto")
+HF_FALLBACK_MODELS = [
+    "meta-llama/Llama-3.1-8B-Instruct",
+    "Qwen/Qwen2.5-72B-Instruct",
+    "mistralai/Mistral-7B-Instruct-v0.3",
+    "HuggingFaceTB/SmolLM3-3B",
+]
 
 if os.getenv("HF_API_TOKEN"):
     try:
         from huggingface_hub import InferenceClient
-        hf_client = InferenceClient(api_key=os.getenv("HF_API_TOKEN"))
+        hf_client = InferenceClient(
+            api_key=os.getenv("HF_API_TOKEN"),
+            provider=HF_PROVIDER,
+        )
         logger.info("✅ HuggingFace client initialized successfully")
     except ImportError:
         logger.warning("⚠️ huggingface_hub not installed. Run: pip install huggingface_hub")
@@ -144,10 +154,11 @@ def get_llm_response(user_message: str) -> str:
 
 def _call_huggingface(user_message: str, max_retries: int = 2) -> str:
     """
-    Call the HuggingFace Inference API with retry logic.
+    Call the HuggingFace Inference API with retry and model fallback logic.
 
     The free tier has rate limits, so we retry with exponential backoff
-    if we get a rate limit error (HTTP 429).
+    if we get a rate limit error (HTTP 429). If a model is not supported
+    by the enabled Inference Providers, we try fallback models.
 
     Args:
         user_message: The user's question.
@@ -156,36 +167,41 @@ def _call_huggingface(user_message: str, max_retries: int = 2) -> str:
     Returns:
         The model's response text.
     """
+    models_to_try = list(dict.fromkeys([HF_MODEL, *HF_FALLBACK_MODELS]))
     last_error = None
 
-    for attempt in range(max_retries + 1):
-        try:
-            # Use the OpenAI-compatible chat.completions interface
-            completion = hf_client.chat.completions.create(
-                model=HF_MODEL,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": user_message},
-                ],
-                max_tokens=500,       # Keep responses concise
-                temperature=0.3,      # Low temp = more focused, factual answers
-            )
-            return completion.choices[0].message.content.strip()
+    for model_name in models_to_try:
+        for attempt in range(max_retries + 1):
+            try:
+                # Use the OpenAI-compatible chat.completions interface
+                completion = hf_client.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": user_message},
+                    ],
+                    max_tokens=500,       # Keep responses concise
+                    temperature=0.3,      # Low temp = more focused, factual answers
+                )
+                return completion.choices[0].message.content.strip()
 
-        except Exception as e:
-            last_error = e
-            error_str = str(e).lower()
+            except Exception as e:
+                last_error = e
+                error_str = str(e).lower()
 
-            # If rate-limited, wait and retry (exponential backoff)
-            if "429" in error_str or "rate" in error_str:
-                wait_time = 2 ** attempt      # 1s, 2s, 4s
-                logger.warning(f"⏳ HF rate limited. Retrying in {wait_time}s (attempt {attempt + 1}/{max_retries + 1})")
-                time.sleep(wait_time)
-            else:
-                # For non-rate-limit errors, don't retry
-                raise
+                # If rate-limited, wait and retry (exponential backoff)
+                if "429" in error_str or "rate" in error_str:
+                    wait_time = 2 ** attempt      # 1s, 2s, 4s
+                    logger.warning(f"⏳ HF rate limited ({model_name}). Retrying in {wait_time}s (attempt {attempt + 1}/{max_retries + 1})")
+                    time.sleep(wait_time)
+                elif "model_not_supported" in error_str or "not supported" in error_str:
+                    logger.warning(f"⚠️ HF model '{model_name}' not supported by enabled providers. Trying next model...")
+                    break
+                else:
+                    # For other errors (e.g., auth failure), don't retry
+                    raise
 
-    # All retries exhausted
+    # All models / retries exhausted
     raise last_error
 
 
